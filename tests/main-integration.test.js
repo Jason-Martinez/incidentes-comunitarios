@@ -1,9 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  createReport, complementReport, confirmIncident, findPotentialDuplicates, getReport,
-  getReports, recordMunicipalDecision, resolveIncident, setReportSeverity, validatePhotos,
+  createReport, complementReport, confirmIncident, filterOwnReports, findPotentialDuplicates, getReport,
+  getReports, isOwnReport, recordMunicipalDecision, resolveIncident, setReportSeverity, validatePhotos,
 } from '../src/services/reportRepository.js';
+import {
+  COMBINED_EVIDENCE_ENABLED,
+  formatEvidenceSummary,
+  isCombinedEvidenceEnabled,
+  setCombinedEvidenceEnabledForTest,
+} from '../src/constants/uiCopy.js';
 import { priorityInfo, sortReceptionReports } from '../src/services/reportPriority.js';
 import { subscribeToReportChanges } from '../src/services/reportNotifications.js';
 import { mockIndexedDB, original } from './helpers/mockIndexedDB.js';
@@ -162,4 +168,59 @@ test('Integración: una confirmación de un ticket secundario consulta el estado
   mockIndexedDB([orphanSecondary]);
   await assert.rejects(() => confirmIncident(orphanSecondary.ticket, [], 'neighbor'), /maestro no está disponible/i);
   assert.equal((await getReport(orphanSecondary.ticket)).confirmations?.length ?? 0, 0);
+});
+
+test('RF-02: filterOwnReports devuelve únicamente los reportes propios del participante y registros v1 sin reporterId', async () => {
+  mockIndexedDB([original]);
+  const mine = await createReport({
+    reporterId: 'citizen-A', audio: null, photos: [photo()], category: 'Baches',
+    position: { lat: 10.001, lng: -84 }, capturedAt: new Date().toISOString(),
+  });
+  const neighborReport = await createReport({
+    reporterId: 'citizen-B', audio: null, photos: [photo()], category: 'Aceras dañadas',
+    position: { lat: 10.002, lng: -84 }, capturedAt: new Date().toISOString(),
+  });
+  const all = await getReports();
+  const filteredForA = filterOwnReports(all, 'citizen-A');
+
+  assert.equal(isOwnReport(mine, 'citizen-A'), true);
+  assert.equal(isOwnReport(neighborReport, 'citizen-A'), false);
+  assert.equal(isOwnReport(original, 'citizen-A'), true);
+  assert.ok(filteredForA.some((item) => item.ticket === mine.ticket));
+  assert.ok(filteredForA.some((item) => item.ticket === original.ticket));
+  assert.ok(!filteredForA.some((item) => item.ticket === neighborReport.ticket));
+});
+
+test('Fase 7 [PROPUESTA]: feature flag desactivado por defecto y publicación combinada de voz y fotos en un único ticket cuando se activa', async () => {
+  mockIndexedDB([]);
+  assert.equal(COMBINED_EVIDENCE_ENABLED, false);
+  assert.equal(isCombinedEvidenceEnabled(), false);
+
+  try {
+    setCombinedEvidenceEnabledForTest(true);
+    assert.equal(isCombinedEvidenceEnabled(), true);
+
+    const voiceBlob = new Blob(['audio-data'], { type: 'audio/webm' });
+    const combinedReport = await createReport({
+      reporterId: 'citizen-combined',
+      audio: voiceBlob,
+      photos: [photo(), photo(), photo()],
+      category: 'Ramas/arbolado',
+      position: { lat: 10.3238, lng: -84.4271, accuracy: 10 },
+      capturedAt: new Date().toISOString(),
+    });
+
+    const persisted = await getReport(combinedReport.ticket);
+    assert.ok(persisted.ticket.startsWith('RC-'));
+    assert.equal(persisted.audio.size, voiceBlob.size);
+    assert.equal(persisted.photos.length, 3);
+    assert.equal(
+      formatEvidenceSummary(persisted, { confirmationStyle: true }),
+      'Recibimos 1 nota de voz y 3 fotos.',
+    );
+    assert.equal(formatEvidenceSummary(persisted), 'Evidencia: 1 audio · 3 fotos');
+  } finally {
+    setCombinedEvidenceEnabledForTest(null);
+  }
+  assert.equal(isCombinedEvidenceEnabled(), false);
 });
